@@ -44,6 +44,8 @@ function code(text, [from, to]) {
     .filter(Boolean)
     // Short keys: the plugin passes WebCrypto where the source uses its own random bytes.
     .map((line) => line.replace('randomBytes: (count: number) => Uint8Array = secureRandomBytes', 'randomBytes: (count: number) => Uint8Array = getRandomBytes'))
+    // Short keys: the apps also skip WebDAV and SFTP's `refused` there; the plugin only talks to S3.
+    .map((line) => line.replace("(error.detail.kind === 'accessDenied' || error.detail.kind === 'refused')", "error.detail.kind === 'accessDenied'"))
     .join('')
     .replace(/\s+/g, '')
     .replace(/,([)\]}])/g, '$1');
