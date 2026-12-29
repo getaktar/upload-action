@@ -23,12 +23,21 @@ function decodeEntities(value: string): string {
   });
 }
 
-/** Raw inner content of every `<tag>...</tag>` block. */
+/**
+ * Raw inner content of every `<tag>...</tag>` block. The closing tag is found
+ * with `indexOf`: some engines read on to the end of the document for each
+ * lazy match, which is slow on a page of 1,000 objects.
+ */
 export function xmlBlocks(xml: string, tag: string): string[] {
-  const pattern = new RegExp(`<${tag}(?:\\s[^>]*)?>([\\s\\S]*?)</${tag}>`, 'g');
+  const open = new RegExp(`<${tag}(?:\\s[^>]*)?>`, 'g');
+  const close = `</${tag}>`;
   const result: string[] = [];
-  let match: RegExpExecArray | null;
-  while ((match = pattern.exec(xml))) result.push(match[1]);
+  while (open.exec(xml)) {
+    const end = xml.indexOf(close, open.lastIndex);
+    if (end < 0) break;
+    result.push(xml.slice(open.lastIndex, end));
+    open.lastIndex = end + close.length;
+  }
   return result;
 }
 

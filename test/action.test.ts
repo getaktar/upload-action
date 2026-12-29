@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 
 import { fillWorkflowVariables, findFiles, markdownFor, readSettings, run, type Env } from '../src/action.ts';
+import { keyGroup, runSeveral } from '../src/batch.ts';
 import { EMPTY_PAYLOAD_HASH, signRequest } from '../src/s3/sigv4.ts';
 
 const base: Env = {
@@ -67,6 +68,51 @@ test('files: globs, each file once, no directories', async () => {
   const found = await findFiles(['shots/**/*.png', 'shots/a.png', 'report.txt', 'shots'], dir);
   assert.deepEqual(found.map((f) => f.slice(dir.length + 1)).sort(), ['report.txt', 'shots/a.png', 'shots/nested/b.png']);
   rmSync(dir, { recursive: true, force: true });
+});
+
+test('files that may want the same key are one group', () => {
+  const date = new Date(2026, 11, 29);
+  const group = (template: string, name: string) => keyGroup(template, name, date);
+  assert.equal(group('ci/{short}.{ext}', 'a.png'), null);
+  assert.equal(group('ci/{filename}.{ext}', 'a.png'), group('ci/{filename}.{ext}', 'a 2.png'));
+  assert.notEqual(group('ci/{filename}.{ext}', 'a.png'), group('ci/{filename}.{ext}', 'b.png'));
+  assert.notEqual(group('ci/{filename}.{ext}', 'a.png'), group('ci/{filename}.{ext}', 'a.jpg'));
+  assert.equal(group('ci/{time}.{ext}', 'a.png'), group('ci/{time}.{ext}', 'b.png'));
+});
+
+test('several at once: limits, order, memory and errors', async () => {
+  const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  const track = () => {
+    const state = { now: 0, most: 0, started: [] as number[] };
+    const work = async (n: number) => {
+      state.started.push(n);
+      state.most = Math.max(state.most, ++state.now);
+      await wait(20 - n);
+      state.now--;
+      return n * 2;
+    };
+    return { state, work };
+  };
+  const items = [10, 11, 12, 13, 14, 15, 16, 17, 18];
+  const free = track();
+  assert.deepEqual(await runSeveral(items, { group: () => null, size: () => 1, work: free.work }), items.map((n) => n * 2));
+  assert.equal(free.state.most, 6);
+  const same = track();
+  await runSeveral(items, { group: () => 'one', size: () => 1, work: same.work });
+  assert.equal(same.state.most, 1);
+  assert.deepEqual(same.state.started, items);
+  const large = track();
+  await runSeveral(items, { group: () => null, size: () => 200_000_000, work: large.work });
+  assert.equal(large.state.most, 2);
+  // 4 fails first, 3 comes first in the list: 3's error, and nothing new is started.
+  const started: number[] = [];
+  const failing = async (n: number) => {
+    started.push(n);
+    await wait(n === 4 ? 1 : 30);
+    if (n === 3 || n === 4) throw new Error(`no ${n}`);
+  };
+  await assert.rejects(runSeveral([3, 4, 5, 6, 7, 8, 9, 10], { group: () => null, size: () => 1, work: failing }), /no 3/);
+  assert.deepEqual(started, [3, 4, 5, 6, 7, 8]);
 });
 
 // MARK: Against MinIO
@@ -146,6 +192,35 @@ test('a run uploads every match and writes outputs and the summary', { skip: !ha
   assert.ok(out.includes(uploads[0].url) && out.includes(uploads[1].url));
   assert.match(out, /"name":"report\.txt"/);
   assert.match(readFileSync(summary, 'utf8'), /^### Uploaded files\n\n!\[home\.png\]/);
+  rmSync(workspace, { recursive: true, force: true });
+});
+
+test('files with the same name each get their own key', { skip: !hasMinio }, async () => {
+  const workspace = mkdtempSync(join(tmpdir(), 'aktar-action-same-'));
+  const folders = Array.from({ length: 8 }, (_, i) => `d${i}`);
+  for (const folder of folders) {
+    mkdirSync(join(workspace, folder));
+    writeFileSync(join(workspace, folder, 'log.txt'), folder);
+  }
+  writeFileSync(join(workspace, 'log 2.txt'), 'named like a copy');
+  const uploads = await run({
+    ...base,
+    INPUT_FILES: 'd*/log.txt\nlog 2.txt',
+    INPUT_PROVIDER: 'minio',
+    INPUT_ENDPOINT: endpoint,
+    'INPUT_PUBLIC-URL': `${endpoint}/ci-uploads`,
+    'INPUT_ACCESS-KEY-ID': 'minioadmin',
+    'INPUT_SECRET-ACCESS-KEY': 'minioadmin',
+    INPUT_PATH: 'same/{filename}.{ext}',
+    GITHUB_WORKSPACE: workspace,
+  });
+  assert.equal(new Set(uploads.map((u) => u.key)).size, 9);
+  assert.equal(uploads[0].key, 'same/log.txt');
+  const host = new URL(endpoint).host;
+  for (const upload of uploads) {
+    const headers = signRequest({ method: 'GET', host, path: new URL(upload.url).pathname, query: [], headers: {}, payloadHash: EMPTY_PAYLOAD_HASH }, { accessKeyId: 'minioadmin', secretAccessKey: 'minioadmin' }, 'us-east-1');
+    assert.equal(await (await fetch(upload.url, { headers })).text(), readFileSync(join(workspace, upload.file), 'utf8'));
+  }
   rmSync(workspace, { recursive: true, force: true });
 });
 

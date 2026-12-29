@@ -3,6 +3,7 @@ import { appendFileSync } from 'node:fs';
 import { glob, readFile, stat } from 'node:fs/promises';
 import path from 'node:path';
 
+import { keyGroup, runSeveral } from './batch.ts';
 import { isImageFilename } from './core/contentType.ts';
 import { DEFAULT_KEY_TEMPLATE } from './core/objectKey.ts';
 import { deriveR2Endpoint, errorMessage, presetDefaultForcePathStyle, presetDefaultRegion, type DestinationConfig, type ProviderPreset, type StorageCredentials } from './core/types.ts';
@@ -194,21 +195,26 @@ export async function run(env: Env = process.env, http: HttpClient = fetchHttp):
   }
   const client = new S3Client(settings.destination, settings.credentials, http);
   const template = fillWorkflowVariables(settings.template, env);
-  const uploads: Upload[] = [];
-  for (const file of files) {
-    const data = await readFile(file);
-    const outcome = await uploadFile({
-      data: data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength) as ArrayBuffer,
-      filename: path.basename(file),
-      destination: settings.destination,
-      client,
-      template,
-      workspace: { workspace: '', document: '', documentFolder: '' },
-      removeLocation: true,
-    });
-    uploads.push({ file: path.relative(cwd, file), name: outcome.filename, url: outcome.url, key: outcome.key, size: outcome.byteSize });
-    console.log(`${path.relative(cwd, file)} -> ${outcome.url}`);
-  }
+  const now = new Date();
+  const sizes = new Map(await Promise.all(files.map(async (file) => [file, (await stat(file)).size] as const)));
+  const uploads = await runSeveral(files, {
+    group: (file) => keyGroup(template, path.basename(file), now),
+    size: (file) => sizes.get(file)!,
+    work: async (file): Promise<Upload> => {
+      const data = await readFile(file);
+      const outcome = await uploadFile({
+        data: data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength) as ArrayBuffer,
+        filename: path.basename(file),
+        destination: settings.destination,
+        client,
+        template,
+        workspace: { workspace: '', document: '', documentFolder: '' },
+        removeLocation: true,
+      });
+      console.log(`${path.relative(cwd, file)} -> ${outcome.url}`);
+      return { file: path.relative(cwd, file), name: outcome.filename, url: outcome.url, key: outcome.key, size: outcome.byteSize };
+    },
+  });
 
   setOutput(env, 'urls', uploads.map((u) => u.url).join('\n'));
   setOutput(env, 'url', uploads[0]?.url ?? '');
