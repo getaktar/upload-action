@@ -1,6 +1,6 @@
 {
   "name": "aktar-upload-action",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "private": true,
   "description": "GitHub Action: upload files to your own S3, Cloudflare R2 or Backblaze B2 bucket and get the links.",
   "license": "MIT",
