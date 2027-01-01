@@ -45,6 +45,8 @@ export const SHORT_CACHE_CONTROL = 'public, max-age=60';
 /** Files from this size on go up in parts, so a dropped connection costs one part, not the file. */
 export const MULTIPART_THRESHOLD = 32 * 1024 * 1024;
 export const PART_SIZE = 16 * 1024 * 1024;
+/** Parts on their way at the same time; each one holds a copy of its bytes. */
+export const PARTS_AT_ONCE = 3;
 const PART_ATTEMPTS = 4;
 
 function headerValue(headers: Record<string, string>, name: string): string | undefined {
@@ -68,12 +70,14 @@ export class S3Client implements Storage {
   private readonly credentials: StorageCredentials;
   private readonly http: HttpClient;
   private readonly endpoint: ParsedEndpoint | null;
+  private readonly partsAtOnce: number;
 
-  constructor(config: DestinationConfig, credentials: StorageCredentials, http: HttpClient) {
+  constructor(config: DestinationConfig, credentials: StorageCredentials, http: HttpClient, partsAtOnce = PARTS_AT_ONCE) {
     this.config = config;
     this.credentials = credentials;
     this.http = http;
     this.endpoint = parseEndpoint(config.endpoint);
+    this.partsAtOnce = partsAtOnce;
   }
 
   // MARK: Addressing
@@ -213,15 +217,30 @@ export class S3Client implements Storage {
     const uploadId = xmlValue(created.text, 'UploadId');
     if (!uploadId) throw new StorageError({ kind: 'unknown', message: 'CreateMultipartUpload: no UploadId' });
 
-    const parts: { partNumber: number; etag: string }[] = [];
     const count = Math.ceil(data.byteLength / PART_SIZE);
-    try {
-      for (let index = 0; index < count; index++) {
+    const parts = new Array<{ partNumber: number; etag: string }>(count);
+    const failures: unknown[] = [];
+    let next = 0;
+    let sent = 0;
+    // Each takes the next part until none is left or one has failed.
+    const sendParts = async () => {
+      while (next < count && failures.length === 0) {
+        const index = next++;
         const partNumber = index + 1;
-        const chunk = data.slice(index * PART_SIZE, Math.min(data.byteLength, (index + 1) * PART_SIZE));
-        parts.push({ partNumber, etag: await this.uploadPart(key, uploadId, partNumber, chunk) });
-        options.onProgress?.(partNumber / count);
+        const chunk = data.slice(index * PART_SIZE, Math.min(data.byteLength, partNumber * PART_SIZE));
+        try {
+          parts[index] = { partNumber, etag: await this.uploadPart(key, uploadId, partNumber, chunk, () => failures.length > 0) };
+          sent += 1;
+          options.onProgress?.(sent / count);
+        } catch (error) {
+          failures.push(error);
+        }
       }
+    };
+    try {
+      // Never rejects, so nothing is still on its way when the upload is given up below.
+      await Promise.all(Array.from({ length: Math.min(this.partsAtOnce, count) }, sendParts));
+      if (failures.length > 0) throw failures[0];
       await this.completeMultipartUpload(key, uploadId, parts, options.ifNoneMatch ?? false);
     } catch (error) {
       await this.send('DELETE', { key, query: [['uploadId', uploadId]] }).catch(() => undefined);
@@ -229,7 +248,8 @@ export class S3Client implements Storage {
     }
   }
 
-  private async uploadPart(key: string, uploadId: string, partNumber: number, chunk: ArrayBuffer): Promise<string> {
+  /** Tries again after a network error, unless `stopped` says another part has failed for good. */
+  private async uploadPart(key: string, uploadId: string, partNumber: number, chunk: ArrayBuffer, stopped: () => boolean): Promise<string> {
     let lastError: unknown;
     for (let attempt = 1; attempt <= PART_ATTEMPTS; attempt++) {
       try {
@@ -250,8 +270,9 @@ export class S3Client implements Storage {
       } catch (error) {
         lastError = error;
         const retryable = error instanceof StorageError && error.isTransient;
-        if (!retryable || attempt === PART_ATTEMPTS) throw error;
+        if (!retryable || attempt === PART_ATTEMPTS || stopped()) throw error;
         await sleep(1000 * 2 ** (attempt - 1));
+        if (stopped()) throw error;
       }
     }
     throw lastError;
